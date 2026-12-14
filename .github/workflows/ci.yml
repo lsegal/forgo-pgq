@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+# An explicit bash shell adds pipefail, so `forgo test | tee` fails when the tests do.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: forgo_pgq_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/forgo_pgq_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.x"
+          cache-dependency-path: go.sum
+      - name: Cache ForGo toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/forgo
+          key: forgo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('script/forgo') }}
+      - name: Build ForGo toolchain
+        run: script/forgo version
+      - name: Test
+        run: script/forgo test -v ./... | tee test.log
+      - name: Check database tests ran
+        run: |
+          if grep -q "TEST_DATABASE_URL is not set" test.log; then
+            echo "::error::pgqtest database tests were skipped"
+            exit 1
+          fi
+          grep -E '^--- PASS: ' test.log | head -n 20
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.x"
+          cache-dependency-path: go.sum
+      - name: Cache ForGo toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/forgo
+          key: forgo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('script/forgo') }}
+      - name: Build ForGo toolchain
+        run: script/forgo version
+      # `forgo fmt` runs the plain gofmt, which cannot parse .fgo files, so
+      # call the toolchain's forgofmt directly.
+      - name: Check formatting
+        run: |
+          forgofmt="$(script/forgo env GOROOT)/bin/forgofmt"
+          files=$("$forgofmt" -l .)
+          if [ -n "$files" ]; then
+            echo "::error::These files need formatting with forgofmt:"
+            echo "$files"
+            "$forgofmt" -d .
+            exit 1
+          fi
+      - name: Vet
+        run: script/forgo vet ./...
