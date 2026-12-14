@@ -15,6 +15,11 @@ if [ ! -x "$root/bin/forgo" ]; then
 fi
 cd "$(dirname "$0")/.."
 export GOROOT="$root" GOTOOLCHAIN=local
+# `forgo fmt` runs gofmt from GOBIN or GOROOT/bin, falling back to the plain gofmt on PATH,
+# which cannot parse .fgo files. The toolchain installs its formatter as forgofmt, so point
+# gofmt at it and make fmt look in the toolchain's bin first.
+[ -e "$root/bin/gofmt" ] || ln -sf forgofmt "$root/bin/gofmt"
+if [ "${1:-}" = fmt ]; then export GOBIN="$root/bin"; fi
 # A vendor/ directory at the root (such as Bundler's vendor/bundle) is not a Go vendor tree.
 case " ${GOFLAGS:-} " in *" -mod="*) ;; *) export GOFLAGS="${GOFLAGS:+$GOFLAGS }-mod=readonly" ;; esac
 exec "$root/bin/forgo" "$@"

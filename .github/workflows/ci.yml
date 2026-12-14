@@ -69,16 +69,13 @@ jobs:
           key: forgo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('script/forgo') }}
       - name: Build ForGo toolchain
         run: script/forgo version
-      # `forgo fmt` runs the plain gofmt, which cannot parse .fgo files, so
-      # call the toolchain's forgofmt directly.
       - name: Check formatting
         run: |
-          forgofmt="$(script/forgo env GOROOT)/bin/forgofmt"
-          files=$("$forgofmt" -l .)
+          files=$(script/forgo fmt ./...)
           if [ -n "$files" ]; then
-            echo "::error::These files need formatting with forgofmt:"
+            echo "::error::These files need formatting with script/forgo fmt ./...:"
             echo "$files"
-            "$forgofmt" -d .
+            git diff
             exit 1
           fi
       - name: Vet
