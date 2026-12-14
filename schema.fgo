@@ -1,0 +1,484 @@
+package pgq
+
+import (
+	"comptime/embed"
+	"fmt"
+)
+
+// A column is a column of a table, or of a query's result.
+type column struct {
+	name     string
+	typ      string // a type of typeNames, an enum, either with [] for an array, or "unsupported X"
+	nullable bool
+	tok      token // where a result column is
+}
+
+type table struct {
+	name    string
+	columns []column
+}
+
+type enum struct {
+	name   string
+	labels []string
+}
+
+// A schema is what the migrations add up to, or what is wrong with them.
+type schema struct {
+	tables []table
+	enums  []enum
+	err    string
+}
+
+//fgo:comptime
+func (s *schema) table(name string) int {
+	for i, t := range s.tables {
+		if t.name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+//fgo:comptime
+func (s *schema) enum(name string) int {
+	for i, e := range s.enums {
+		if e.name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+//fgo:comptime
+func (t table) column(name string) int {
+	for i, c := range t.columns {
+		if c.name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+// findMigrations returns the nearest directory called migrations in the
+// directory of the calling package or one of the four above it.
+//
+//fgo:comptime
+func findMigrations() string {
+	dir := "migrations"
+	for range 5 {
+		if embed.Exists(dir) && embed.IsDir(dir) {
+			return dir
+		}
+		dir = "../" + dir
+	}
+	return ""
+}
+
+// readSchema reads the .sql files in dir in the order of their names. The
+// compiler tracks the files, so that a change to them recompiles the callers.
+//
+//fgo:comptime
+func readSchema(dir string) schema {
+	var s schema
+	if dir == "" {
+		s.err = "there is no migrations directory next to this package or above it"
+		return s
+	}
+	names := embed.ReadDir(dir) + "\n"
+	start := 0
+	for i := 0; i < len(names); i++ {
+		if names[i] != '\n' {
+			continue
+		}
+		name := names[start:i]
+		start = i + 1
+		if len(name) < 4 || name[len(name)-4:] != ".sql" {
+			continue
+		}
+		path := dir + "/" + name
+		src := embed.ReadFile(path)
+		p := parser{toks: lex([]string{src}), s: &s}
+		p.migration()
+		if len(p.errs) > 0 {
+			line := 1
+			for j := 0; j < p.errs[0].tok.start; j++ {
+				if src[j] == '\n' {
+					line++
+				}
+			}
+			s.err = fmt.Sprintf("%s:%d: %s", path, line, p.errs[0].msg)
+			return s
+		}
+	}
+	return s
+}
+
+// migration applies the statements of a file to the schema. It follows CREATE
+// TABLE, ALTER TABLE, DROP TABLE, CREATE TYPE AS ENUM and ALTER TYPE ADD
+// VALUE, and skips every other statement.
+//
+//fgo:comptime
+func (p *parser) migration() {
+	for p.peek().kind != endToken && len(p.errs) == 0 {
+		switch {
+		case p.word("create"):
+			if p.word("table") {
+				p.createTable()
+			} else if p.word("type") {
+				p.createType()
+			}
+		case p.word("alter"):
+			if p.word("table") {
+				p.alterTable()
+			} else if p.word("type") {
+				p.alterType()
+			}
+		case p.word("drop"):
+			if p.word("table") {
+				p.dropTable()
+			}
+		}
+		p.skipTo(";")
+		p.symbol(";")
+	}
+}
+
+// skipTo skips tokens up to one of stops outside parentheses.
+//
+//fgo:comptime
+func (p *parser) skipTo(stops ...string) {
+	depth := 0
+	for {
+		t := p.peek()
+		if t.kind == endToken {
+			return
+		}
+		if t.kind == symbolToken {
+			if depth == 0 {
+				for _, s := range stops {
+					if t.text == s {
+						return
+					}
+				}
+			}
+			if t.text == "(" {
+				depth++
+			} else if t.text == ")" {
+				if depth == 0 {
+					return
+				}
+				depth--
+			}
+		}
+		p.pos++
+	}
+}
+
+// qualifiedName parses a name that can have a schema in front of it.
+//
+//fgo:comptime
+func (p *parser) qualifiedName(what string) token {
+	name := p.name(what)
+	for p.symbol(".") {
+		name = p.name(what)
+	}
+	return name
+}
+
+//fgo:comptime
+func (p *parser) ifExists() {
+	if p.word("if") {
+		p.word("not")
+		p.needWord("exists")
+	}
+}
+
+//fgo:comptime
+func (p *parser) createTable() {
+	p.ifExists()
+	name := p.qualifiedName("a table")
+	if p.s.table(name.text) >= 0 {
+		p.fail(name, "table "+name.text+" already exists")
+		return
+	}
+	t := table{name: name.text}
+	p.needSymbol("(")
+	for len(p.errs) == 0 && !p.symbol(")") {
+		if p.word("primary") {
+			p.needWord("key")
+			p.needSymbol("(")
+			for len(p.errs) == 0 {
+				col := p.name("a column")
+				if i := t.column(col.text); i >= 0 {
+					t.columns[i].nullable = false
+				}
+				if !p.symbol(",") {
+					break
+				}
+			}
+			p.needSymbol(")")
+			p.skipTo(",")
+		} else if p.isWord("constraint", "unique", "check", "foreign", "exclude", "like") {
+			p.skipTo(",")
+		} else {
+			c := p.columnDef()
+			if t.column(c.name) >= 0 {
+				p.fail(p.toks[p.pos-1], "column "+c.name+" already exists")
+			}
+			t.columns = append(t.columns, c)
+		}
+		if !p.symbol(",") {
+			p.needSymbol(")")
+			break
+		}
+	}
+	p.s.tables = append(p.s.tables, t)
+}
+
+// columnDef parses the definition of a column and its constraints.
+//
+//fgo:comptime
+func (p *parser) columnDef() column {
+	name := p.name("a column")
+	c := column{name: name.text, typ: p.typeName(), nullable: true}
+	for len(p.errs) == 0 {
+		t := p.peek()
+		if t.kind == endToken || t.kind == symbolToken && (t.text == "," || t.text == ")" || t.text == ";") {
+			break
+		}
+		switch {
+		case p.word("not"):
+			if p.word("null") {
+				c.nullable = false
+			}
+		case p.word("primary"):
+			p.needWord("key")
+			c.nullable = false
+		case p.symbol("("):
+			p.skipTo()
+			p.needSymbol(")")
+		default:
+			p.pos++
+		}
+	}
+	return c
+}
+
+// typeName parses a type and returns its name in typeNames, the name of an
+// enum, either with [] for an array, or "unsupported X".
+//
+//fgo:comptime
+func (p *parser) typeName() string {
+	t := p.qualifiedName("a type")
+	name := t.text
+	switch name {
+	case "double":
+		p.word("precision")
+		name = "double precision"
+	case "character":
+		if p.word("varying") {
+			name = "varchar"
+		}
+	case "timestamp", "time":
+		if p.symbol("(") {
+			p.skipTo()
+			p.needSymbol(")")
+		}
+		if p.word("with") {
+			p.needWord("time")
+			p.needWord("zone")
+			name += "tz"
+		} else if p.word("without") {
+			p.needWord("time")
+			p.needWord("zone")
+		}
+	}
+	if p.symbol("(") {
+		p.skipTo()
+		p.needSymbol(")")
+	}
+	typ := canonicalType(name)
+	if typ == "" {
+		if p.s.enum(name) >= 0 {
+			typ = name
+		} else {
+			typ = "unsupported " + name
+		}
+	}
+	for p.symbol("[") {
+		if p.peek().kind == numberToken {
+			p.next()
+		}
+		p.needSymbol("]")
+		typ += "[]"
+	}
+	if p.word("array") {
+		typ += "[]"
+	}
+	return typ
+}
+
+// canonicalType returns the name in typeNames of a built-in type, or "".
+//
+//fgo:comptime
+func canonicalType(name string) string {
+	switch name {
+	case "uuid", "text", "boolean", "smallint", "integer", "bigint", "timestamptz", "timestamp", "date", "jsonb", "json", "bytea", "real", "double precision":
+		return name
+	case "varchar", "char", "character", "citext", "name":
+		return "text"
+	case "bool":
+		return "boolean"
+	case "int2", "smallserial":
+		return "smallint"
+	case "int", "int4", "serial":
+		return "integer"
+	case "int8", "bigserial":
+		return "bigint"
+	case "float4":
+		return "real"
+	case "float8":
+		return "double precision"
+	}
+	return ""
+}
+
+//fgo:comptime
+func (p *parser) alterTable() {
+	p.ifExists()
+	p.word("only")
+	name := p.qualifiedName("a table")
+	i := p.s.table(name.text)
+	if i < 0 {
+		p.fail(name, "unknown table "+name.text)
+		return
+	}
+	t := &p.s.tables[i]
+	for len(p.errs) == 0 {
+		switch {
+		case p.word("add"):
+			if !p.isWord("constraint", "primary", "unique", "check", "foreign", "exclude") {
+				p.word("column")
+				p.ifExists()
+				c := p.columnDef()
+				if t.column(c.name) >= 0 {
+					p.fail(p.toks[p.pos-1], "column "+c.name+" already exists")
+				}
+				t.columns = append(t.columns, c)
+			}
+		case p.word("drop"):
+			if !p.isWord("constraint") {
+				p.word("column")
+				p.ifExists()
+				col := p.name("a column")
+				j := t.column(col.text)
+				if j < 0 {
+					p.fail(col, "unknown column "+col.text+" in table "+t.name)
+					return
+				}
+				var kept []column
+				for k, c := range t.columns {
+					if k != j {
+						kept = append(kept, c)
+					}
+				}
+				t.columns = kept
+			}
+		case p.word("rename"):
+			if p.word("to") {
+				t.name = p.name("a table").text
+				break
+			}
+			if p.isWord("constraint") {
+				break
+			}
+			p.word("column")
+			col := p.name("a column")
+			j := t.column(col.text)
+			if j < 0 {
+				p.fail(col, "unknown column "+col.text+" in table "+t.name)
+				return
+			}
+			p.needWord("to")
+			t.columns[j].name = p.name("a column").text
+		case p.word("alter"):
+			p.word("column")
+			col := p.name("a column")
+			j := t.column(col.text)
+			if j < 0 {
+				p.fail(col, "unknown column "+col.text+" in table "+t.name)
+				return
+			}
+			if p.word("set") {
+				if p.word("not") {
+					p.needWord("null")
+					t.columns[j].nullable = false
+				} else if p.word("data") {
+					p.needWord("type")
+					t.columns[j].typ = p.typeName()
+				}
+			} else if p.word("drop") {
+				if p.word("not") {
+					p.needWord("null")
+					t.columns[j].nullable = true
+				}
+			} else if p.word("type") {
+				t.columns[j].typ = p.typeName()
+			}
+		}
+		p.skipTo(",", ";")
+		if !p.symbol(",") {
+			return
+		}
+	}
+}
+
+//fgo:comptime
+func (p *parser) dropTable() {
+	p.ifExists()
+	for len(p.errs) == 0 {
+		name := p.qualifiedName("a table")
+		var kept []table
+		for _, t := range p.s.tables {
+			if t.name != name.text {
+				kept = append(kept, t)
+			}
+		}
+		p.s.tables = kept
+		if !p.symbol(",") {
+			return
+		}
+	}
+}
+
+//fgo:comptime
+func (p *parser) createType() {
+	name := p.qualifiedName("a type")
+	if !p.word("as") || !p.word("enum") {
+		return
+	}
+	e := enum{name: name.text}
+	p.needSymbol("(")
+	for len(p.errs) == 0 && p.peek().kind == stringToken {
+		e.labels = append(e.labels, p.next().text)
+		if !p.symbol(",") {
+			break
+		}
+	}
+	p.needSymbol(")")
+	p.s.enums = append(p.s.enums, e)
+}
+
+//fgo:comptime
+func (p *parser) alterType() {
+	name := p.qualifiedName("a type")
+	i := p.s.enum(name.text)
+	if i < 0 || !p.word("add") || !p.word("value") {
+		return
+	}
+	p.ifExists()
+	if p.peek().kind == stringToken {
+		p.s.enums[i].labels = append(p.s.enums[i].labels, p.next().text)
+	}
+}

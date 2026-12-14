@@ -1,0 +1,12 @@
+// Package badschema has a migration that pgq cannot follow.
+package badschema
+
+import (
+	"context"
+
+	"github.com/lsegal/forgo-pgq"
+)
+
+func statements(ctx context.Context, db pgq.DB) {
+	pgq.Query(ctx, db, `SELECT 1 AS one`)
+}

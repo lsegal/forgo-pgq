@@ -1,0 +1,1400 @@
+package pgq
+
+import "strconv"
+
+// A parser parses migrations and statements.
+type parser struct {
+	toks []token
+	pos  int
+	errs []parseError
+	s    *schema
+	q    *query
+}
+
+type parseError struct {
+	tok token
+	msg string
+}
+
+// A query is a statement that has been checked against a schema.
+type query struct {
+	text    string    // with $1 and so on for the holes
+	columns []column  // of the result
+	holes   []holeUse // what each hole stands for
+	toks    []token   // the hole tokens
+}
+
+// A holeUse is what a hole is compared with or stored in. name describes it
+// in errors. A hole for a column that can be NULL can also be a pointer.
+type holeUse struct {
+	name     string
+	typ      string
+	nullable bool
+}
+
+// A value is the result of an expression. typ is a type of a column,
+// "number", "unknown" for a string literal, "null", "" for a hole whose type
+// is not known yet, or "invalid" after an error.
+type value struct {
+	typ      string
+	nullable bool
+	hole     int // the hole the value is, or -1
+	tok      token
+	name     string // of a column or function, which a result column gets
+	text     string // of a string literal
+	castFrom string // the type of a column that was cast to typ
+}
+
+// A source is a table in a FROM clause, or the table of a statement.
+type source struct {
+	alias    string
+	t        table
+	nullable bool // on the right of a LEFT JOIN
+}
+
+type scope struct {
+	sources []source
+	outer   *scope
+	output  []column // for ORDER BY
+}
+
+//fgo:comptime
+func (p *parser) peek() token { return p.toks[p.pos] }
+
+//fgo:comptime
+func (p *parser) peekAt(n int) token {
+	if p.pos+n < len(p.toks) {
+		return p.toks[p.pos+n]
+	}
+	return p.toks[len(p.toks)-1]
+}
+
+//fgo:comptime
+func (p *parser) next() token {
+	t := p.toks[p.pos]
+	if t.kind != endToken {
+		p.pos++
+	}
+	return t
+}
+
+//fgo:comptime
+func (p *parser) fail(t token, msg string) { p.errs = append(p.errs, parseError{t, msg}) }
+
+// unexpected reports that the next token is not what it should be.
+//
+//fgo:comptime
+func (p *parser) unexpected(want string) {
+	t := p.peek()
+	if t.kind == badToken {
+		p.fail(t, t.text)
+	} else {
+		p.fail(t, "expected "+want+", found "+t.String())
+	}
+}
+
+// word skips the next token if it is the keyword w.
+//
+//fgo:comptime
+func (p *parser) word(w string) bool {
+	if t := p.peek(); t.kind != wordToken || t.text != w {
+		return false
+	}
+	p.pos++
+	return true
+}
+
+// isWord reports whether the next token is one of the keywords ws.
+//
+//fgo:comptime
+func (p *parser) isWord(ws ...string) bool {
+	t := p.peek()
+	if t.kind != wordToken {
+		return false
+	}
+	for _, w := range ws {
+		if t.text == w {
+			return true
+		}
+	}
+	return false
+}
+
+//fgo:comptime
+func (p *parser) symbol(s string) bool {
+	if t := p.peek(); t.kind != symbolToken || t.text != s {
+		return false
+	}
+	p.pos++
+	return true
+}
+
+//fgo:comptime
+func (p *parser) isSymbol(s string) bool {
+	t := p.peek()
+	return t.kind == symbolToken && t.text == s
+}
+
+//fgo:comptime
+func (p *parser) needWord(w string) {
+	if len(p.errs) == 0 && !p.word(w) {
+		p.unexpected(upper(w))
+	}
+}
+
+//fgo:comptime
+func (p *parser) needSymbol(s string) bool {
+	if p.symbol(s) {
+		return true
+	}
+	p.unexpected(s)
+	return false
+}
+
+//fgo:comptime
+func (p *parser) name(what string) token {
+	if p.peek().kind != wordToken {
+		if len(p.errs) == 0 {
+			p.unexpected("the name of " + what)
+		}
+		return p.peek()
+	}
+	return p.next()
+}
+
+// parseQuery parses and checks a statement, with holes between texts. With
+// named, every column of the result needs a name. The grammar is
+//
+//	SELECT [DISTINCT] items [FROM from] [WHERE cond] [GROUP BY expr, ...]
+//		[HAVING cond] [ORDER BY expr [ASC | DESC] [NULLS FIRST | LAST], ...]
+//		[LIMIT expr] [OFFSET expr] [FOR UPDATE | SHARE [OF alias, ...] [NOWAIT | SKIP LOCKED]]
+//	INSERT INTO table [AS alias] [(column, ...)]
+//		VALUES (expr | DEFAULT, ...), ... | DEFAULT VALUES | SELECT ...
+//		[ON CONFLICT [(column, ...) [WHERE cond]] DO NOTHING | DO UPDATE SET column = expr, ... [WHERE cond]]
+//		[RETURNING items]
+//	UPDATE table [[AS] alias] SET column = expr, ... [FROM from] [WHERE cond] [RETURNING items]
+//	DELETE FROM table [[AS] alias] [USING from] [WHERE cond] [RETURNING items]
+//
+// where items are *, alias.* or expr [[AS] name], and from is a list of
+// tables, each with an optional alias, joined with commas, [INNER] JOIN,
+// LEFT [OUTER] JOIN or CROSS JOIN.
+//
+//fgo:comptime
+func parseQuery(s *schema, texts []string, named bool) (query, []parseError) {
+	q := query{holes: make([]holeUse, len(texts)-1), toks: make([]token, len(texts)-1)}
+	p := parser{toks: lex(texts), s: s, q: &q}
+	for _, t := range p.toks {
+		if t.kind == holeToken {
+			q.toks[t.part] = t
+		}
+	}
+	top := &scope{}
+	switch {
+	case p.isWord("select"):
+		q.columns = p.selectStmt(top)
+	case p.word("insert"):
+		q.columns = p.insertStmt()
+	case p.word("update"):
+		q.columns = p.updateStmt()
+	case p.word("delete"):
+		q.columns = p.deleteStmt()
+	default:
+		p.unexpected("SELECT, INSERT, UPDATE or DELETE")
+		return q, p.errs
+	}
+	p.symbol(";")
+	if len(p.errs) == 0 && p.peek().kind != endToken {
+		p.unexpected("end of statement")
+	}
+	for _, c := range q.columns {
+		if named && c.name == "" && c.typ != "invalid" {
+			p.fail(c.tok, "give this column a name with AS")
+		}
+	}
+	if len(p.errs) == 0 {
+		for i, h := range q.holes {
+			if h.typ == "" {
+				p.fail(q.toks[i], "cannot tell the type of this value: compare it with a column, or cast it as in ${value}::text")
+			}
+		}
+	}
+	for i, text := range texts {
+		if i > 0 {
+			q.text += "$" + strconv.Itoa(i)
+		}
+		q.text += text
+	}
+	return q, p.errs
+}
+
+// selectStmt parses a SELECT statement and returns its columns. The items come
+// before the tables that they are in, so it reads the FROM clause first.
+//
+//fgo:comptime
+func (p *parser) selectStmt(outer *scope) []column {
+	p.needWord("select")
+	p.word("distinct")
+	items := p.pos
+	p.skipToWord("from")
+	sc := &scope{outer: outer}
+	hasFrom := p.word("from")
+	if hasFrom {
+		p.from(sc)
+	}
+	rest := p.pos
+	p.pos = items
+	cols := p.items(sc)
+	if hasFrom {
+		if !p.isWord("from") && len(p.errs) == 0 {
+			p.unexpected("FROM")
+		}
+		p.pos = rest
+	}
+	sc.output = cols
+	if p.word("where") {
+		p.or(sc)
+	}
+	if p.word("group") {
+		p.needWord("by")
+		for len(p.errs) == 0 {
+			p.or(sc)
+			if !p.symbol(",") {
+				break
+			}
+		}
+	}
+	if p.word("having") {
+		p.or(sc)
+	}
+	if p.word("order") {
+		p.needWord("by")
+		for len(p.errs) == 0 {
+			p.or(sc)
+			if !p.word("asc") {
+				p.word("desc")
+			}
+			if p.word("nulls") {
+				if !p.word("first") {
+					p.needWord("last")
+				}
+			}
+			if !p.symbol(",") {
+				break
+			}
+		}
+	}
+	for _, clause := range []string{"limit", "offset"} {
+		if p.word(clause) {
+			v := p.additive(sc)
+			p.assign(column{name: upper(clause), typ: "bigint"}, v)
+		}
+	}
+	if p.word("for") {
+		if p.word("no") {
+			p.needWord("key")
+			p.needWord("update")
+		} else if p.word("key") {
+			p.needWord("share")
+		} else if !p.word("update") {
+			p.needWord("share")
+		}
+		if p.word("of") {
+			for len(p.errs) == 0 {
+				name := p.name("a table")
+				found := false
+				for _, src := range sc.sources {
+					found = found || src.alias == name.text
+				}
+				if !found && name.kind == wordToken {
+					p.fail(name, "unknown table or alias "+name.text)
+				}
+				if !p.symbol(",") {
+					break
+				}
+			}
+		}
+		if p.word("skip") {
+			p.needWord("locked")
+		} else {
+			p.word("nowait")
+		}
+	}
+	return cols
+}
+
+// skipToWord skips tokens up to the keyword w outside parentheses.
+//
+//fgo:comptime
+func (p *parser) skipToWord(w string) {
+	depth := 0
+	for {
+		t := p.peek()
+		if t.kind == endToken || depth == 0 && t.kind == wordToken && t.text == w {
+			return
+		}
+		if t.kind == symbolToken && t.text == "(" {
+			depth++
+		} else if t.kind == symbolToken && t.text == ")" {
+			if depth == 0 {
+				return
+			}
+			depth--
+		}
+		p.pos++
+	}
+}
+
+// from parses tables and joins into sc.
+//
+//fgo:comptime
+func (p *parser) from(sc *scope) {
+	p.fromItem(sc, false)
+	for len(p.errs) == 0 {
+		switch {
+		case p.symbol(","):
+			p.fromItem(sc, false)
+		case p.word("cross"):
+			p.needWord("join")
+			p.fromItem(sc, false)
+		case p.isWord("join", "inner", "left"):
+			left := p.word("left")
+			if left {
+				p.word("outer")
+			} else {
+				p.word("inner")
+			}
+			p.needWord("join")
+			p.fromItem(sc, left)
+			p.needWord("on")
+			p.or(sc)
+		default:
+			return
+		}
+	}
+}
+
+//fgo:comptime
+func (p *parser) fromItem(sc *scope, nullable bool) {
+	name := p.qualifiedName("a table")
+	src := source{alias: name.text, nullable: nullable}
+	i := p.s.table(name.text)
+	if i < 0 {
+		if name.kind == wordToken {
+			p.fail(name, "unknown table "+name.text)
+		}
+		src.t = table{name: name.text}
+	} else {
+		src.t = p.s.tables[i]
+	}
+	p.alias(&src)
+	for _, other := range sc.sources {
+		if other.alias == src.alias {
+			p.fail(name, "table "+src.alias+" is in the statement twice: give one of them an alias")
+		}
+	}
+	sc.sources = append(sc.sources, src)
+}
+
+// alias parses an optional alias for src.
+//
+//fgo:comptime
+func (p *parser) alias(src *source) {
+	if p.word("as") {
+		src.alias = p.name("an alias").text
+		return
+	}
+	if p.peek().kind == wordToken && !p.isWord("where", "join", "inner", "left", "right", "full", "cross", "natural", "on", "using",
+		"order", "group", "having", "limit", "offset", "for", "union", "returning", "set", "values", "default", "select", "window", "fetch") {
+		src.alias = p.next().text
+	}
+}
+
+// items parses what a SELECT or RETURNING returns.
+//
+//fgo:comptime
+func (p *parser) items(sc *scope) []column {
+	var cols []column
+	for len(p.errs) == 0 {
+		start := p.peek()
+		var added []column
+		if p.symbol("*") {
+			for _, src := range sc.sources {
+				added = append(added, src.columns()...)
+			}
+		} else if p.peek().kind == wordToken && p.peekAt(1).text == "." && p.peekAt(2).text == "*" {
+			name := p.next()
+			p.pos += 2
+			found := false
+			for _, src := range sc.sources {
+				if src.alias == name.text {
+					added = append(added, src.columns()...)
+					found = true
+				}
+			}
+			if !found {
+				p.fail(name, "unknown table or alias "+name.text)
+			}
+		} else {
+			v := p.or(sc)
+			c := column{name: v.name, typ: v.typ, nullable: v.nullable}
+			if p.word("as") {
+				c.name = p.name("a column").text
+			} else if p.peek().kind == wordToken && !p.isWord("from", "where", "order", "group", "limit", "offset", "for", "having", "union") {
+				c.name = p.next().text
+			}
+			switch c.typ {
+			case "number":
+				c.typ = "integer"
+			case "unknown":
+				c.typ = "text"
+			case "null", "":
+				if v.hole >= 0 {
+					p.fail(v.tok, "cannot tell the type of this column: cast it, as in ${value}::text")
+				} else {
+					p.fail(v.tok, "cannot tell the type of this column: cast it, as in NULL::text")
+				}
+				c.typ = "invalid"
+			}
+			c.tok = v.tok
+			added = append(added, c)
+		}
+		for _, c := range added {
+			for _, other := range cols {
+				if other.name == c.name && c.name != "" {
+					p.fail(start, "column "+c.name+" is selected twice: rename one with AS")
+				}
+			}
+			cols = append(cols, c)
+		}
+		if !p.symbol(",") {
+			break
+		}
+	}
+	return cols
+}
+
+//fgo:comptime
+func (src source) columns() []column {
+	var cols []column
+	for _, c := range src.t.columns {
+		c.nullable = c.nullable || src.nullable
+		cols = append(cols, c)
+	}
+	return cols
+}
+
+//fgo:comptime
+func (p *parser) target() (source, bool) {
+	name := p.qualifiedName("a table")
+	i := p.s.table(name.text)
+	if i < 0 {
+		if name.kind == wordToken {
+			p.fail(name, "unknown table "+name.text)
+		}
+		return source{}, false
+	}
+	src := source{alias: name.text, t: p.s.tables[i]}
+	p.alias(&src)
+	return src, true
+}
+
+// columnOf looks up a column of the table that a statement changes.
+//
+//fgo:comptime
+func (p *parser) columnOf(t table, name token) (column, bool) {
+	if name.kind != wordToken {
+		return column{}, false
+	}
+	i := t.column(name.text)
+	if i < 0 {
+		p.fail(name, "unknown column "+name.text+" in table "+t.name)
+		return column{}, false
+	}
+	c := t.columns[i]
+	if !p.supported(c, name) {
+		return column{}, false
+	}
+	return c, true
+}
+
+//fgo:comptime
+func (p *parser) insertStmt() []column {
+	p.needWord("into")
+	src, ok := p.target()
+	if !ok {
+		return nil
+	}
+	var cols []column
+	if p.symbol("(") {
+		for len(p.errs) == 0 {
+			name := p.name("a column")
+			c, ok := p.columnOf(src.t, name)
+			if !ok {
+				c = column{name: name.text, typ: "invalid"}
+			}
+			cols = append(cols, c)
+			if !p.symbol(",") {
+				break
+			}
+		}
+		p.needSymbol(")")
+	} else {
+		cols = src.t.columns
+	}
+	empty := &scope{}
+	switch {
+	case p.word("default"):
+		p.needWord("values")
+	case p.word("values"):
+		for len(p.errs) == 0 {
+			p.needSymbol("(")
+			n := 0
+			for len(p.errs) == 0 {
+				if n >= len(cols) || !p.word("default") {
+					v := p.or(empty)
+					if n < len(cols) {
+						p.assign(cols[n], v)
+					}
+				}
+				n++
+				if !p.symbol(",") {
+					break
+				}
+			}
+			if n != len(cols) && len(p.errs) == 0 {
+				p.fail(p.peek(), "VALUES has "+strconv.Itoa(n)+" values for "+strconv.Itoa(len(cols))+" columns")
+			}
+			p.needSymbol(")")
+			if !p.symbol(",") {
+				break
+			}
+		}
+	case p.isWord("select"):
+		start := p.peek()
+		got := p.selectStmt(empty)
+		if len(got) != len(cols) && len(p.errs) == 0 {
+			p.fail(start, "SELECT has "+strconv.Itoa(len(got))+" columns for "+strconv.Itoa(len(cols)))
+		}
+		for i := 0; i < len(got) && i < len(cols); i++ {
+			p.assign(cols[i], value{typ: got[i].typ, nullable: got[i].nullable, hole: -1, tok: start, name: got[i].name})
+		}
+	default:
+		p.unexpected("VALUES, DEFAULT VALUES or SELECT")
+		return nil
+	}
+	sc := &scope{sources: []source{src}}
+	if p.word("on") {
+		p.needWord("conflict")
+		if p.symbol("(") {
+			for len(p.errs) == 0 {
+				p.columnOf(src.t, p.name("a column"))
+				if !p.symbol(",") {
+					break
+				}
+			}
+			p.needSymbol(")")
+			if p.word("where") {
+				p.or(sc)
+			}
+		}
+		p.needWord("do")
+		if !p.word("nothing") {
+			p.needWord("update")
+			excluded := &scope{sources: []source{src, {alias: "excluded", t: src.t}}}
+			p.set(excluded, src.t)
+			if p.word("where") {
+				p.or(excluded)
+			}
+		}
+	}
+	return p.returning(sc)
+}
+
+//fgo:comptime
+func (p *parser) updateStmt() []column {
+	src, ok := p.target()
+	if !ok {
+		return nil
+	}
+	sc := &scope{sources: []source{src}}
+	setAt := p.pos
+	p.skipToWord("from")
+	hasFrom := p.word("from")
+	if hasFrom {
+		p.from(sc)
+	}
+	rest := p.pos
+	p.pos = setAt
+	p.set(sc, src.t)
+	if hasFrom {
+		if !p.isWord("from") && len(p.errs) == 0 {
+			p.unexpected("FROM")
+		}
+		p.pos = rest
+	}
+	if p.word("where") {
+		p.or(sc)
+	}
+	return p.returning(&scope{sources: []source{src}})
+}
+
+// set parses SET column = expr, ... for a column of t.
+//
+//fgo:comptime
+func (p *parser) set(sc *scope, t table) {
+	p.needWord("set")
+	for len(p.errs) == 0 {
+		name := p.name("a column")
+		c, ok := p.columnOf(t, name)
+		p.needSymbol("=")
+		if !p.word("default") {
+			v := p.or(sc)
+			if ok {
+				p.assign(c, v)
+			}
+		}
+		if !p.symbol(",") {
+			break
+		}
+	}
+}
+
+//fgo:comptime
+func (p *parser) deleteStmt() []column {
+	p.needWord("from")
+	src, ok := p.target()
+	if !ok {
+		return nil
+	}
+	sc := &scope{sources: []source{src}}
+	if p.word("using") {
+		p.from(sc)
+	}
+	if p.word("where") {
+		p.or(sc)
+	}
+	return p.returning(&scope{sources: []source{src}})
+}
+
+//fgo:comptime
+func (p *parser) returning(sc *scope) []column {
+	if !p.word("returning") {
+		return nil
+	}
+	return p.items(sc)
+}
+
+// or parses conditions with OR, AND, NOT and parentheses.
+//
+//fgo:comptime
+func (p *parser) or(sc *scope) value {
+	v := p.and(sc)
+	for p.word("or") {
+		p.and(sc)
+		v = boolean(v.tok)
+	}
+	return v
+}
+
+//fgo:comptime
+func (p *parser) and(sc *scope) value {
+	v := p.not(sc)
+	for p.word("and") {
+		p.not(sc)
+		v = boolean(v.tok)
+	}
+	return v
+}
+
+//fgo:comptime
+func (p *parser) not(sc *scope) value {
+	if t := p.peek(); p.word("not") {
+		p.not(sc)
+		return boolean(t)
+	}
+	return p.predicate(sc)
+}
+
+//fgo:comptime
+func boolean(t token) value { return value{typ: "boolean", hole: -1, tok: t} }
+
+// predicate parses a comparison:
+//
+//	EXISTS (SELECT ...)
+//	expr IS [NOT] NULL | TRUE | FALSE
+//	expr = | <> | != | < | <= | > | >= | @> | <@ | && expr
+//	expr = | <> ANY | ALL (expr)
+//	expr [NOT] IN (expr, ... | SELECT ...)
+//	expr [NOT] LIKE | ILIKE expr
+//	expr [NOT] BETWEEN expr AND expr
+//
+//fgo:comptime
+func (p *parser) predicate(sc *scope) value {
+	start := p.peek()
+	if p.word("exists") {
+		p.needSymbol("(")
+		p.selectStmt(sc)
+		p.needSymbol(")")
+		return boolean(start)
+	}
+	left := p.additive(sc)
+	if p.word("is") {
+		p.word("not")
+		if !p.word("null") && !p.word("true") && !p.word("false") {
+			p.unexpected("NULL")
+		}
+		return boolean(start)
+	}
+	negated := p.isWord("not") && (p.peekAt(1).text == "in" || p.peekAt(1).text == "like" || p.peekAt(1).text == "ilike" || p.peekAt(1).text == "between")
+	if negated {
+		p.next()
+	}
+	switch {
+	case p.word("in"):
+		p.needSymbol("(")
+		if p.isWord("select") {
+			at := p.peek()
+			cols := p.selectStmt(sc)
+			if len(cols) != 1 {
+				p.fail(at, "a subquery in IN has to return one column")
+			} else {
+				p.compare(left, value{typ: cols[0].typ, nullable: true, hole: -1, tok: at, name: cols[0].name})
+			}
+		} else {
+			for len(p.errs) == 0 {
+				p.compare(left, p.additive(sc))
+				if !p.symbol(",") {
+					break
+				}
+			}
+		}
+		p.needSymbol(")")
+		return boolean(start)
+	case p.word("like") || p.word("ilike"):
+		p.compare(left, p.additive(sc))
+		p.compare(value{typ: "text", hole: -1, tok: start, name: "LIKE"}, left)
+		return boolean(start)
+	case p.word("between"):
+		p.compare(left, p.additive(sc))
+		p.needWord("and")
+		p.compare(left, p.additive(sc))
+		return boolean(start)
+	}
+	op := p.peek()
+	if op.kind != symbolToken {
+		return left
+	}
+	switch op.text {
+	case "=", "<>", "!=", "<", "<=", ">", ">=", "@>", "<@", "&&":
+		p.pos++
+	default:
+		return left
+	}
+	if p.word("any") || p.word("all") || p.word("some") {
+		p.needSymbol("(")
+		right := p.additive(sc)
+		p.needSymbol(")")
+		if !arrayType(right.typ) && right.typ != "" && right.typ != "invalid" && right.typ != "null" {
+			p.fail(right.tok, "ANY needs an array, not "+right.describe())
+			return boolean(start)
+		}
+		p.compare(left.array(), right)
+		return boolean(start)
+	}
+	right := p.additive(sc)
+	if op.text == "@>" || op.text == "<@" || op.text == "&&" {
+		for _, v := range []value{left, right} {
+			if v.typ != "" && v.typ != "invalid" && v.typ != "unknown" && !arrayType(v.typ) {
+				p.fail(v.tok, op.text+" needs arrays, not "+v.describe())
+			}
+		}
+	}
+	p.compare(left, right)
+	return boolean(start)
+}
+
+//fgo:comptime
+func arrayType(typ string) bool { return len(typ) > 2 && typ[len(typ)-2:] == "[]" }
+
+// array is v as the element of an array.
+//
+//fgo:comptime
+func (v value) array() value {
+	switch v.typ {
+	case "", "invalid", "null", "unknown", "number":
+		v.typ = "invalid"
+	default:
+		v.typ += "[]"
+	}
+	return v
+}
+
+//fgo:comptime
+func (v value) describe() string {
+	switch v.typ {
+	case "", "invalid":
+		return v.tok.String()
+	}
+	return v.tok.String() + " (" + v.typ + ")"
+}
+
+// additive parses expr + - || -> ->> expr, and the operators that bind tighter.
+//
+//fgo:comptime
+func (p *parser) additive(sc *scope) value {
+	v := p.multiplicative(sc)
+	for {
+		op := p.peek()
+		if !p.symbol("+") && !p.symbol("-") && !p.symbol("||") && !p.symbol("->") && !p.symbol("->>") {
+			return v
+		}
+		right := p.multiplicative(sc)
+		if op.text == "->" || op.text == "->>" {
+			if v.typ != "jsonb" && v.typ != "json" && v.typ != "invalid" {
+				p.fail(v.tok, op.text+" needs jsonb, not "+v.describe())
+			}
+			v = value{typ: "jsonb", nullable: true, hole: -1, tok: v.tok, name: v.name}
+			if op.text == "->>" {
+				v.typ = "text"
+			}
+			continue
+		}
+		if op.text == "||" {
+			text := value{typ: "text", hole: -1, tok: op, name: "||"}
+			p.compare(text, v)
+			p.compare(text, right)
+			v = value{typ: "text", nullable: v.nullable || right.nullable, hole: -1, tok: v.tok, name: v.name}
+			continue
+		}
+		v = p.arithmetic(v, right)
+	}
+}
+
+//fgo:comptime
+func (p *parser) multiplicative(sc *scope) value {
+	v := p.unary(sc)
+	for p.isSymbol("*") || p.isSymbol("/") || p.isSymbol("%") {
+		p.next()
+		v = p.arithmetic(v, p.unary(sc))
+	}
+	return v
+}
+
+//fgo:comptime
+func (p *parser) arithmetic(left, right value) value {
+	p.compare(left, right)
+	for _, v := range []value{left, right} {
+		if v.typ != "" && v.typ != "invalid" && v.typ != "null" && !numeric(v.typ) {
+			p.fail(v.tok, "cannot do arithmetic with "+v.describe())
+			return value{typ: "invalid", hole: -1, tok: left.tok}
+		}
+	}
+	v := left
+	if v.typ == "number" || v.typ == "" {
+		v.typ = right.typ
+	}
+	v.nullable = left.nullable || right.nullable
+	v.hole = -1
+	return v
+}
+
+//fgo:comptime
+func numeric(typ string) bool {
+	switch typ {
+	case "smallint", "integer", "bigint", "real", "double precision", "number":
+		return true
+	}
+	return false
+}
+
+//fgo:comptime
+func (p *parser) unary(sc *scope) value {
+	if t := p.peek(); p.symbol("-") {
+		v := p.unary(sc)
+		if v.typ == "number" || v.typ == "" || v.typ == "invalid" || numeric(v.typ) {
+			v.hole = -1
+			return v
+		}
+		p.fail(t, "cannot negate "+v.describe())
+		return value{typ: "invalid", hole: -1, tok: t}
+	}
+	return p.cast(sc)
+}
+
+// cast parses expr::type.
+//
+//fgo:comptime
+func (p *parser) cast(sc *scope) value {
+	v := p.primary(sc)
+	for p.symbol("::") {
+		at := p.peek()
+		typ := p.typeName()
+		if len(typ) > 12 && typ[:12] == "unsupported " {
+			p.fail(at, "pgq does not support type "+typ[12:])
+			typ = "invalid"
+		}
+		if v.hole >= 0 && v.typ == "" {
+			p.q.holes[v.hole] = holeUse{name: "::" + typ, typ: typ}
+		}
+		if v.typ == "unknown" && p.s.enum(typ) >= 0 {
+			p.checkLabel(typ, v)
+		}
+		from := ""
+		if v.name != "" && v.typ != typ && v.typ != "" && v.typ != "invalid" {
+			from = v.typ
+		}
+		v = value{typ: typ, nullable: v.nullable, hole: -1, tok: v.tok, name: v.name, castFrom: from}
+	}
+	return v
+}
+
+// primary parses a hole, a literal, a column, a function call, a CASE, an
+// ARRAY[...] or an expression in parentheses.
+//
+//fgo:comptime
+func (p *parser) primary(sc *scope) value {
+	t := p.peek()
+	switch t.kind {
+	case holeToken:
+		p.next()
+		return value{hole: t.part, tok: t}
+	case numberToken:
+		p.next()
+		return value{typ: "number", hole: -1, tok: t}
+	case stringToken:
+		p.next()
+		return value{typ: "unknown", hole: -1, tok: t, text: t.text}
+	case symbolToken:
+		if p.symbol("(") {
+			var v value
+			if p.isWord("select") {
+				cols := p.selectStmt(sc)
+				if len(cols) != 1 {
+					p.fail(t, "a subquery used as a value has to return one column")
+					v = value{typ: "invalid", hole: -1, tok: t}
+				} else {
+					v = value{typ: cols[0].typ, nullable: true, hole: -1, tok: t, name: cols[0].name}
+				}
+			} else {
+				v = p.or(sc)
+			}
+			p.needSymbol(")")
+			return v
+		}
+	case wordToken:
+		switch t.text {
+		case "true", "false":
+			p.next()
+			return value{typ: "boolean", hole: -1, tok: t, name: "bool"}
+		case "null":
+			p.next()
+			return value{typ: "null", nullable: true, hole: -1, tok: t}
+		case "current_timestamp":
+			p.next()
+			return value{typ: "timestamptz", hole: -1, tok: t, name: "current_timestamp"}
+		case "case":
+			p.next()
+			return p.caseExpr(sc, t)
+		case "array":
+			if p.peekAt(1).text == "[" {
+				p.pos += 2
+				v := value{hole: -1, tok: t, name: "array"}
+				for len(p.errs) == 0 && !p.isSymbol("]") {
+					e := p.or(sc)
+					p.compare(v, e)
+					if v.typ == "" || v.typ == "number" || v.typ == "unknown" {
+						v.typ = e.typ
+					}
+					if !p.symbol(",") {
+						break
+					}
+				}
+				p.needSymbol("]")
+				if v.typ == "" || v.typ == "number" || v.typ == "unknown" || v.typ == "null" {
+					p.fail(t, "cannot tell the type of this array: cast it, as in ARRAY[...]::text[]")
+					return value{typ: "invalid", hole: -1, tok: t}
+				}
+				v.typ += "[]"
+				return v
+			}
+		}
+		if p.peekAt(1).text == "(" && p.peekAt(1).kind == symbolToken {
+			p.next()
+			return p.call(sc, t)
+		}
+		return p.columnRef(sc)
+	}
+	p.unexpected("a value")
+	if t.kind != endToken {
+		p.next()
+	}
+	return value{typ: "invalid", hole: -1, tok: t}
+}
+
+//fgo:comptime
+func (p *parser) caseExpr(sc *scope, t token) value {
+	v := value{hole: -1, tok: t, name: "case", nullable: true}
+	var operand value
+	simple := !p.isWord("when")
+	if simple {
+		operand = p.or(sc)
+	}
+	for len(p.errs) == 0 && p.word("when") {
+		cond := p.or(sc)
+		if simple {
+			p.compare(operand, cond)
+		}
+		p.needWord("then")
+		e := p.or(sc)
+		v = p.merge(v, e)
+	}
+	if p.word("else") {
+		v.nullable = false
+		e := p.or(sc)
+		v = p.merge(v, e)
+	}
+	p.needWord("end")
+	return v
+}
+
+// merge is the type of a CASE or coalesce with v and e as results.
+//
+//fgo:comptime
+func (p *parser) merge(v, e value) value {
+	p.compare(v, e)
+	if v.typ == "" || v.typ == "number" || v.typ == "unknown" || v.typ == "null" {
+		v.typ = e.typ
+	}
+	v.nullable = v.nullable || e.nullable
+	return v
+}
+
+// call parses a call of one of the functions that pgq knows the type of.
+//
+//fgo:comptime
+func (p *parser) call(sc *scope, t token) value {
+	p.needSymbol("(")
+	var args []value
+	star := false
+	if p.symbol("*") {
+		star = true
+	} else if !p.isSymbol(")") {
+		p.word("distinct")
+		for len(p.errs) == 0 {
+			args = append(args, p.or(sc))
+			if !p.symbol(",") {
+				break
+			}
+		}
+	}
+	p.needSymbol(")")
+	v := value{hole: -1, tok: t, name: t.text}
+	nargs := func(n int) bool {
+		if len(args) != n {
+			p.fail(t, t.text+" takes "+strconv.Itoa(n)+" arguments")
+			return false
+		}
+		return true
+	}
+	switch t.text {
+	case "count":
+		if !star {
+			nargs(1)
+		}
+		v.typ = "bigint"
+	case "coalesce", "greatest", "least":
+		if len(args) == 0 {
+			p.fail(t, t.text+" needs arguments")
+			v.typ = "invalid"
+			break
+		}
+		v = args[0]
+		for _, a := range args[1:] {
+			if t.text == "coalesce" {
+				nullable := v.nullable && a.nullable
+				v = p.merge(v, a)
+				v.nullable = nullable
+			} else {
+				v = p.merge(v, a)
+			}
+		}
+		for _, a := range args {
+			if a.hole >= 0 && p.q.holes[a.hole].typ == "" && v.typ != "" {
+				p.compare(v, a)
+			}
+		}
+		if v.typ == "number" {
+			v.typ = "integer"
+		} else if v.typ == "unknown" {
+			v.typ = "text"
+		}
+		v.hole, v.tok, v.name = -1, t, t.text
+	case "nullif":
+		if nargs(2) {
+			p.compare(args[0], args[1])
+			v = args[0]
+			v.hole, v.tok, v.name, v.nullable = -1, t, t.text, true
+		}
+	case "lower", "upper", "trim", "btrim", "ltrim", "rtrim":
+		v.typ = "text"
+		if nargs(1) {
+			p.compare(value{typ: "text", hole: -1, tok: t, name: t.text}, args[0])
+			v.nullable = args[0].nullable
+		}
+	case "length", "char_length":
+		v.typ = "integer"
+		if nargs(1) {
+			p.compare(value{typ: "text", hole: -1, tok: t, name: t.text}, args[0])
+			v.nullable = args[0].nullable
+		}
+	case "cardinality", "array_length":
+		v.typ = "integer"
+		v.nullable = true
+		if len(args) > 0 && args[0].typ != "" && args[0].typ != "invalid" && !arrayType(args[0].typ) {
+			p.fail(args[0].tok, t.text+" needs an array, not "+args[0].describe())
+		}
+	case "unnest":
+		// unnest(array) in a select list: one row per element, so the
+		// element can be NULL.
+		v.nullable = true
+		if nargs(1) {
+			switch a := args[0]; {
+			case arrayType(a.typ):
+				v.typ = a.typ[:len(a.typ)-2]
+			case a.typ == "" || a.typ == "invalid":
+				v.typ = "invalid"
+			default:
+				p.fail(a.tok, t.text+" needs an array, not "+a.describe())
+				v.typ = "invalid"
+			}
+		}
+	case "max", "min":
+		if nargs(1) {
+			v.typ = args[0].typ
+			v.nullable = true
+		}
+	case "sum":
+		v.typ = "bigint"
+		v.nullable = true
+		if nargs(1) && args[0].typ == "bigint" {
+			v.typ = "unsupported numeric"
+			p.fail(t, "sum of a bigint is numeric, which pgq does not support: cast it")
+		}
+	case "now", "statement_timestamp", "clock_timestamp", "transaction_timestamp":
+		nargs(0)
+		v.typ = "timestamptz"
+	case "gen_random_uuid":
+		nargs(0)
+		v.typ = "uuid"
+	case "jsonb_build_object", "jsonb_build_array":
+		v.typ = "jsonb"
+	case "to_jsonb":
+		nargs(1)
+		v.typ = "jsonb"
+	default:
+		p.fail(t, "unknown function "+t.text)
+		v.typ = "invalid"
+	}
+	return v
+}
+
+// columnRef parses [alias.]column.
+//
+//fgo:comptime
+func (p *parser) columnRef(sc *scope) value {
+	first := p.next()
+	var alias token
+	name := first
+	if p.symbol(".") {
+		alias = first
+		name = p.name("a column")
+		if name.kind != wordToken {
+			return value{typ: "invalid", hole: -1, tok: name}
+		}
+	}
+	bad := value{typ: "invalid", hole: -1, tok: name, name: name.text}
+	for s := sc; s != nil; s = s.outer {
+		var found []value
+		for _, src := range s.sources {
+			if alias.kind != 0 && src.alias != alias.text {
+				continue
+			}
+			i := src.t.column(name.text)
+			if i < 0 {
+				if alias.kind != 0 && len(src.t.columns) > 0 {
+					p.fail(name, "unknown column "+name.text+" in table "+src.t.name)
+					return bad
+				}
+				continue
+			}
+			c := src.t.columns[i]
+			if !p.supported(c, name) {
+				return bad
+			}
+			found = append(found, value{typ: c.typ, nullable: c.nullable || src.nullable, hole: -1, tok: name, name: c.name})
+		}
+		if len(found) > 1 {
+			p.fail(name, "column "+name.text+" is ambiguous: write it as alias."+name.text)
+			return bad
+		}
+		if len(found) == 1 {
+			return found[0]
+		}
+		if alias.kind == 0 {
+			for _, c := range s.output {
+				if c.name == name.text {
+					return value{typ: c.typ, nullable: c.nullable, hole: -1, tok: name, name: c.name}
+				}
+			}
+		}
+	}
+	if alias.kind != 0 {
+		known := false
+		for s := sc; s != nil; s = s.outer {
+			for _, src := range s.sources {
+				known = known || src.alias == alias.text
+			}
+		}
+		if !known {
+			p.fail(alias, "unknown table or alias "+alias.text)
+		}
+		return bad
+	}
+	for _, src := range sc.sources {
+		if len(src.t.columns) == 0 {
+			return bad
+		}
+	}
+	if len(sc.sources) == 1 {
+		p.fail(name, "unknown column "+name.text+" in table "+sc.sources[0].t.name)
+	} else {
+		p.fail(name, "unknown column "+name.text)
+	}
+	return bad
+}
+
+// supported reports an error if c has a type that pgq cannot bind or scan.
+//
+//fgo:comptime
+func (p *parser) supported(c column, at token) bool {
+	if len(c.typ) > 12 && c.typ[:12] == "unsupported " {
+		p.fail(at, "column "+c.name+" has type "+c.typ[12:]+", which pgq does not support")
+		return false
+	}
+	return true
+}
+
+// compare checks that a and b can be compared, and gives a hole the type of
+// what it is compared with.
+//
+//fgo:comptime
+func (p *parser) compare(a, b value) {
+	if a.typ == "invalid" || b.typ == "invalid" {
+		return
+	}
+	for _, v := range []value{a, b} {
+		if v.castFrom != "" {
+			p.fail(v.tok, "compare "+v.name+" as "+v.castFrom+": a cast skips its index")
+			return
+		}
+	}
+	if a.hole >= 0 && a.typ == "" {
+		a, b = b, a
+	}
+	if b.hole >= 0 && b.typ == "" {
+		if a.typ != "" && a.typ != "number" && a.typ != "unknown" && a.typ != "null" {
+			p.q.holes[b.hole] = holeUse{name: a.name, typ: a.typ}
+		}
+		return
+	}
+	if !p.compatible(a, b) {
+		p.fail(b.tok, "cannot compare "+a.describe()+" with "+b.describe())
+	}
+}
+
+// assign checks that v can be stored in c. A hole gets the type of c.
+//
+//fgo:comptime
+func (p *parser) assign(c column, v value) {
+	if c.typ == "invalid" || v.typ == "invalid" {
+		return
+	}
+	if v.hole >= 0 && v.typ == "" {
+		p.q.holes[v.hole] = holeUse{name: c.name, typ: c.typ, nullable: c.nullable}
+		return
+	}
+	if v.typ == "null" && !c.nullable {
+		p.fail(v.tok, "column "+c.name+" cannot be NULL")
+		return
+	}
+	if !p.compatible(value{typ: c.typ, hole: -1, tok: v.tok, name: c.name}, v) {
+		p.fail(v.tok, "cannot use "+v.describe()+" for "+c.name+" ("+c.typ+")")
+	}
+}
+
+// compatible reports whether values of the types of a and b can be compared,
+// as PostgreSQL would without a cast. A string literal goes with any type that
+// is not a number or a boolean, and has to be a label of an enum.
+//
+//fgo:comptime
+func (p *parser) compatible(a, b value) bool {
+	if a.typ == "" || b.typ == "" || a.typ == "null" || b.typ == "null" || a.typ == b.typ {
+		return true
+	}
+	if b.typ == "unknown" {
+		a, b = b, a
+	}
+	if a.typ == "unknown" {
+		if numeric(b.typ) || b.typ == "boolean" {
+			return false
+		}
+		if p.s.enum(b.typ) >= 0 {
+			p.checkLabel(b.typ, a)
+		}
+		return true
+	}
+	if numeric(a.typ) && numeric(b.typ) {
+		return true
+	}
+	time := func(t string) bool { return t == "timestamptz" || t == "timestamp" || t == "date" }
+	if time(a.typ) && time(b.typ) {
+		return true
+	}
+	json := func(t string) bool { return t == "jsonb" || t == "json" }
+	return json(a.typ) && json(b.typ)
+}
+
+// checkLabel reports a string literal that is not a label of enum typ.
+//
+//fgo:comptime
+func (p *parser) checkLabel(typ string, v value) {
+	e := p.s.enums[p.s.enum(typ)]
+	for _, l := range e.labels {
+		if l == v.text {
+			return
+		}
+	}
+	p.fail(v.tok, v.tok.String()+" is not a value of "+typ)
+}
+
+// fieldName returns the Go name of a column: created_at is CreatedAt, and id
+// is ID.
+//
+//fgo:comptime
+func fieldName(name string) string {
+	field := ""
+	start := 0
+	for i := 0; i <= len(name); i++ {
+		if i < len(name) && name[i] != '_' {
+			continue
+		}
+		word := name[start:i]
+		start = i + 1
+		if word == "id" || word == "url" || word == "uid" || word == "jwk" {
+			field += upper(word)
+		} else if word != "" {
+			field += upper(word[:1]) + word[1:]
+		}
+	}
+	return field
+}

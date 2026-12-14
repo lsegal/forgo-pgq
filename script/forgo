@@ -1,0 +1,20 @@
+#!/bin/sh
+# Runs the pinned forgo toolchain at the repository root, building it from source the first time.
+set -eu
+FORGO_REF=d3bb2e8aa60d64bcd144810816fc86e38130df72
+root="${FORGO_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/forgo/$FORGO_REF}"
+if [ ! -x "$root/bin/forgo" ]; then
+	bootstrap="${GOROOT_BOOTSTRAP:-$(env -u GOROOT go env GOROOT)}"
+	tmp="$root.tmp.$$"
+	rm -rf "$tmp"
+	mkdir -p "$tmp"
+	curl -fsSL "https://github.com/lsegal/forgo/archive/$FORGO_REF.tar.gz" | tar -xz -C "$tmp" --strip-components=1
+	(cd "$tmp/src" && GOROOT_BOOTSTRAP="$bootstrap" ./make.bash) >&2
+	rm -rf "$root"
+	mv "$tmp" "$root"
+fi
+cd "$(dirname "$0")/.."
+export GOROOT="$root" GOTOOLCHAIN=local
+# A vendor/ directory at the root (such as Bundler's vendor/bundle) is not a Go vendor tree.
+case " ${GOFLAGS:-} " in *" -mod="*) ;; *) export GOFLAGS="${GOFLAGS:+$GOFLAGS }-mod=readonly" ;; esac
+exec "$root/bin/forgo" "$@"

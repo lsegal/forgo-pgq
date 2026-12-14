@@ -1,0 +1,26 @@
+12:60: cannot use string for id (uuid), which needs github.com/google/uuid.UUID
+13:33: unknown column naem in table authors
+13:57: unknown column nmae in table authors
+14:37: unknown table author
+15:31: unknown column nmae in table authors
+15:92: unknown table or alias c
+16:29: column id is ambiguous: write it as alias.id
+17:58: 'angry' is not a value of mood
+17:76: cannot compare name (text) with 5 (number)
+18:62: cannot use []string for id (uuid[]), which needs []github.com/google/uuid.UUID
+19:77: cannot use untyped int for nickname (text), which needs string or *string
+20:74: VALUES has 1 values for 2 columns
+21:40: unknown column nick in table authors
+22:21: the statement returns no columns: use pgq.Exec, or add RETURNING
+23:29: unknown function upcase
+24:58: write a parameter as ${value}, not $1
+25:31: cannot tell the type of this column: cast it, as in ${value}::text
+26:52: expected a value, found end of statement
+27:66: cannot use untyped string for created_at (timestamptz), which needs time.Time
+27:97: cannot use string for settings (jsonb), which needs []byte
+28:33: column id is selected twice: rename one with AS
+29:53: compare id as uuid: a cast skips its index
+30:107: unknown column ibsn in table books
+31:36: unnest needs an array, not name (text)
+32:51: && needs arrays, not name (text)
+32:61: cannot use []string for name (text), which needs string

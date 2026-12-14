@@ -1,0 +1,386 @@
+package pgqtest
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/lsegal/forgo-pgq"
+)
+
+// pool returns a pool on a new schema with the tables in migrations.
+func pool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_DATABASE_URL is not set")
+	}
+	ctx := context.Background()
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+	schema := "pgq_" + hex.EncodeToString(b)
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	db, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, `CREATE SCHEMA `+schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = db.Exec(context.Background(), `DROP SCHEMA `+schema+` CASCADE`)
+		db.Close()
+	})
+	names, err := filepath.Glob("migrations/*.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		sql, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(ctx, string(sql)); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	return db
+}
+
+func addAuthor(t *testing.T, db pgq.DB, name string, nickname *string) uuid.UUID {
+	t.Helper()
+	a, err := pgq.One(pgq.Query(t.Context(), db, `INSERT INTO authors (name, nickname) VALUES (${name}, ${nickname}) RETURNING id`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a.ID
+}
+
+func TestJoins(t *testing.T) {
+	db := pool(t)
+	ctx := t.Context()
+	nick := "Ann"
+	ann := addAuthor(t, db, "Ann Author", &nick)
+	ed := addAuthor(t, db, "Ed Editor", nil)
+	if err := pgq.Exec(ctx, db, `
+		INSERT INTO books (author_id, editor_id, title, page_count)
+		VALUES (${ann}, ${ed}, 'Edited', ${int32(120)}), (${ann}, NULL, 'Alone', NULL)
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := pgq.Query(ctx, db, `
+		SELECT b.title, b.page_count, a.name AS author, a.nickname, e.name AS editor
+		FROM books b
+		JOIN authors a ON a.id = b.author_id
+		LEFT JOIN authors e ON e.id = b.editor_id
+		WHERE a.id = ${ann}
+		ORDER BY b.title
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The assignment checks the types: a LEFT JOIN's columns can be NULL.
+	var got []struct {
+		Title     string
+		PageCount *int32
+		Author    string
+		Nickname  *string
+		Editor    *string
+	} = rows
+	if len(got) != 2 || got[0].Title != "Alone" || got[0].Editor != nil || got[0].PageCount != nil ||
+		got[1].Title != "Edited" || *got[1].Editor != "Ed Editor" || *got[1].PageCount != 120 || *got[1].Nickname != "Ann" {
+		t.Errorf("got %+v", got)
+	}
+
+	counts, err := pgq.Query(ctx, db, `
+		SELECT a.name, count(b.id) AS books FROM authors a, books b
+		WHERE b.author_id = a.id AND NOT EXISTS (SELECT 1 FROM books o WHERE o.author_id = a.id AND o.title = 'Missing')
+		GROUP BY a.name
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(counts) != 1 || counts[0].Name != "Ann Author" || counts[0].Books != 2 {
+		t.Errorf("counts %+v", counts)
+	}
+}
+
+func TestWrites(t *testing.T) {
+	db := pool(t)
+	ctx := t.Context()
+	id := addAuthor(t, db, "Writer", nil)
+
+	updated, err := pgq.Query(ctx, db, `
+		UPDATE authors SET nickname = ${"W"}, visits = visits + 1, mood = 'sad' WHERE id = ${id}
+		RETURNING nickname, visits, mood
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(updated) != 1 || *updated[0].Nickname != "W" || updated[0].Visits != 1 || updated[0].Mood != "sad" {
+		t.Errorf("updated %+v", updated)
+	}
+
+	deleted, err := pgq.Query(ctx, db, `DELETE FROM authors WHERE id = ${id} RETURNING id, name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deleted) != 1 || deleted[0].ID != id || deleted[0].Name != "Writer" {
+		t.Errorf("deleted %+v", deleted)
+	}
+	if _, err := pgq.One(pgq.Query(ctx, db, `SELECT id FROM authors WHERE id = ${id}`)); !errors.Is(err, pgx.ErrNoRows) {
+		t.Errorf("after delete: %v", err)
+	}
+
+	again, err := pgq.Query(ctx, db, `
+		INSERT INTO authors (id, name) VALUES (${id}, 'First')
+		ON CONFLICT (id) DO UPDATE SET name = excluded.name || '!'
+		RETURNING name
+	`)
+	if err != nil || len(again) != 1 || again[0].Name != "First" {
+		t.Errorf("insert: %+v, %v", again, err)
+	}
+	again, err = pgq.Query(ctx, db, `
+		INSERT INTO authors (id, name) VALUES (${id}, 'Second')
+		ON CONFLICT (id) DO UPDATE SET name = excluded.name || '!'
+		RETURNING name
+	`)
+	if err != nil || len(again) != 1 || again[0].Name != "Second!" {
+		t.Errorf("upsert: %+v, %v", again, err)
+	}
+}
+
+func TestConflictOnPartialIndex(t *testing.T) {
+	db := pool(t)
+	ctx := t.Context()
+	author := addAuthor(t, db, "Writer", nil)
+	isbn := "978-0"
+	for i, want := range []int{1, 0} {
+		rows, err := pgq.Query(ctx, db, `
+			INSERT INTO books (author_id, title, isbn) VALUES (${author}, 'Draft', ${isbn})
+			ON CONFLICT (isbn) WHERE isbn IS NOT NULL DO NOTHING RETURNING id
+		`)
+		if err != nil || len(rows) != want {
+			t.Errorf("insert %d: %d rows, %v", i, len(rows), err)
+		}
+	}
+}
+
+func TestAny(t *testing.T) {
+	db := pool(t)
+	ctx := t.Context()
+	a := addAuthor(t, db, "A", nil)
+	b := addAuthor(t, db, "B", nil)
+	addAuthor(t, db, "C", nil)
+
+	rows, err := pgq.Query(ctx, db, `SELECT name FROM authors WHERE id = ANY(${[]uuid.UUID{a, b}}) ORDER BY name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || rows[0].Name != "A" || rows[1].Name != "B" {
+		t.Errorf("got %+v", rows)
+	}
+	names := []string{"C"}
+	rows, err = pgq.Query(ctx, db, `SELECT name FROM authors WHERE name = ANY(${names}) OR name IN ('A', ${"B"}) ORDER BY name`)
+	if err != nil || len(rows) != 3 {
+		t.Errorf("got %+v, %v", rows, err)
+	}
+}
+
+// unnest in a select list reads each element of an array column as its own
+// row, so a GROUP BY or DISTINCT counts or lists the elements.
+func TestUnnest(t *testing.T) {
+	db := pool(t)
+	ctx := t.Context()
+	for _, tags := range [][]string{{"b", "a"}, {"a"}, {}} {
+		if err := pgq.Exec(ctx, db, `INSERT INTO authors (name, tags) VALUES ('U', ${tags})`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	counts, err := pgq.Query(ctx, db, `
+		SELECT unnest(tags) AS tag, count(*) AS n FROM authors WHERE name = 'U' GROUP BY 1 ORDER BY 2 DESC, 1
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, r := range counts {
+		var tag *string = r.Tag
+		got = append(got, *tag+"="+strconv.FormatInt(r.N, 10))
+	}
+	if strings.Join(got, ",") != "a=2,b=1" {
+		t.Errorf("counts %v", got)
+	}
+	distinct, err := pgq.Query(ctx, db, `SELECT DISTINCT unnest(tags) AS tag FROM authors WHERE name = 'U' ORDER BY 1`)
+	if err != nil || len(distinct) != 2 || *distinct[0].Tag != "a" || *distinct[1].Tag != "b" {
+		t.Errorf("distinct %+v, %v", distinct, err)
+	}
+}
+
+func TestNullable(t *testing.T) {
+	db := pool(t)
+	ctx := t.Context()
+	nick := "N"
+	var none *string
+	id := addAuthor(t, db, "Nullable", none)
+
+	// A column that can be NULL takes a value or a pointer.
+	if err := pgq.Exec(ctx, db, `UPDATE authors SET nickname = ${nick}, deleted_at = ${time.Unix(10, 0)} WHERE id = ${id}`); err != nil {
+		t.Fatal(err)
+	}
+	row, err := pgq.One(pgq.Query(ctx, db, `SELECT nickname, deleted_at, big, coalesce(nickname, name) AS shown FROM authors WHERE id = ${id}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var shown string = row.Shown
+	if *row.Nickname != "N" || !row.DeletedAt.Equal(time.Unix(10, 0)) || row.Big != nil || shown != "N" {
+		t.Errorf("got %+v", row)
+	}
+	if err := pgq.Exec(ctx, db, `UPDATE authors SET nickname = ${none}, deleted_at = ${nil} WHERE id = ${id}`); err != nil {
+		t.Fatal(err)
+	}
+	row, err = pgq.One(pgq.Query(ctx, db, `SELECT nickname, deleted_at, big, coalesce(nickname, name) AS shown FROM authors WHERE id = ${id} AND deleted_at IS NULL`))
+	if err != nil || row.Nickname != nil || row.DeletedAt != nil || row.Shown != "Nullable" {
+		t.Errorf("got %+v, %v", row, err)
+	}
+}
+
+func TestTypes(t *testing.T) {
+	db := pool(t)
+	ctx := t.Context()
+	created := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	settingsJSON := []byte(`{"x": 1}`)
+	row, err := pgq.One(pgq.Query(ctx, db, `
+		INSERT INTO authors (name, mood, tags, settings, big, created_at)
+		VALUES ('Typed', ${"curious"}, ${[]string{"a", "b"}}, ${settingsJSON}, ${int64(1) << 40}, ${created})
+		RETURNING id, mood, tags, settings, big, created_at
+	`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		id       uuid.UUID = row.ID
+		mood     string    = row.Mood
+		tags     []string  = row.Tags
+		settings []byte    = row.Settings
+		big      *int64    = row.Big
+		at       time.Time = row.CreatedAt
+	)
+	if id == uuid.Nil || mood != "curious" || !reflect.DeepEqual(tags, []string{"a", "b"}) || string(settings) != `{"x": 1}` || *big != 1<<40 || !at.Equal(created) {
+		t.Errorf("got %+v", row)
+	}
+
+	found, err := pgq.Query(ctx, db, `
+		SELECT name, cardinality(tags) AS n FROM authors
+		WHERE mood = 'curious' AND tags @> ${[]string{"b"}} AND settings->>'x' = '1' AND created_at < ${time.Now()}
+	`)
+	if err != nil || len(found) != 1 || found[0].Name != "Typed" || *found[0].N != 2 {
+		t.Errorf("found %+v, %v", found, err)
+	}
+
+	overlap, err := pgq.Query(ctx, db, `SELECT name FROM authors WHERE tags && ${[]string{"z", "a"}}`)
+	if err != nil || len(overlap) != 1 || overlap[0].Name != "Typed" {
+		t.Errorf("overlap %+v, %v", overlap, err)
+	}
+}
+
+// Statements run in a transaction as well as in the pool.
+func TestTransactions(t *testing.T) {
+	db := pool(t)
+	ctx := t.Context()
+	for _, commit := range []bool{false, true} {
+		tx, err := db.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := addAuthor(t, tx, "Tx", nil)
+		if inside, err := pgq.Query(ctx, tx, `SELECT id FROM authors WHERE id = ${id}`); err != nil || len(inside) != 1 {
+			t.Fatalf("inside: %v, %v", inside, err)
+		}
+		if commit {
+			err = tx.Commit(ctx)
+		} else {
+			err = tx.Rollback(ctx)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		outside, err := pgq.Query(ctx, db, `SELECT id FROM authors WHERE id = ${id}`)
+		if err != nil || len(outside) != map[bool]int{false: 0, true: 1}[commit] {
+			t.Errorf("commit %v: %v, %v", commit, outside, err)
+		}
+	}
+}
+
+func TestDatabaseErrors(t *testing.T) {
+	db := pool(t)
+	ctx := t.Context()
+	id := uuid.New()
+	err := pgq.Exec(ctx, db, `INSERT INTO books (author_id, title) VALUES (${id}, 'Orphan')`)
+	if err == nil || !strings.Contains(err.Error(), "foreign key") {
+		t.Errorf("got %v", err)
+	}
+	if _, err := pgq.One(pgq.Query(ctx, db, `SELECT id FROM authors WHERE id = ${id}`)); !errors.Is(err, pgx.ErrNoRows) {
+		t.Errorf("got %v", err)
+	}
+}
+
+// The packages in ../testdata have mistakes, which the compiler and vet
+// report where they are in the string. Each want file lists them.
+func TestCompileErrors(t *testing.T) {
+	files, err := filepath.Glob("../testdata/*/want")
+	if err != nil || len(files) == 0 {
+		t.Fatal("no tests: ", err)
+	}
+	forgo := filepath.Join(runtime.GOROOT(), "bin", "forgo")
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want []string
+		for line := range strings.Lines(strings.ReplaceAll(string(data), "\r", "")) {
+			if line = strings.TrimSpace(line); line != "" {
+				want = append(want, line)
+			}
+		}
+		dir := filepath.ToSlash(filepath.Dir(file))
+		for _, args := range [][]string{{"build", "-gcflags=-e", "./" + filepath.Base(dir)}, {"vet", "./" + filepath.Base(dir)}} {
+			cmd := exec.Command(forgo, args...)
+			cmd.Dir = filepath.Dir(dir)
+			out, err := cmd.CombinedOutput()
+			if err == nil {
+				t.Errorf("%s: forgo %s succeeded", dir, args[0])
+			}
+			var got []string
+			for line := range strings.Lines(string(out)) {
+				if _, msg, ok := strings.Cut(line, "errors.fgo:"); ok {
+					got = append(got, strings.TrimSpace(msg))
+				}
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("%s: forgo %s:\n%s\nwant:\n%s", dir, args[0], out, strings.Join(want, "\n"))
+			}
+		}
+	}
+}
